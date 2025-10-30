@@ -1,0 +1,937 @@
+Complete Guide: Building Custom RUM with
+Spring Boot and Faro
+
+Overview
+
+This guide provides complete implementation details for building a self-hosted Real User Monitoring
+(RUM) system that works in offline environments without internet access. The system uses:
+
+Grafana Faro SDK (customized) for data collection
+
+Spring Boot backend for data processing and storage
+
+Custom Angular/React dashboard for visualization
+
+Architecture
+
+System Components
+
+1. Frontend (Browser)
+
+Custom Faro wrapper package
+
+Performance data collection
+
+Sends data to local Spring Boot collector
+
+2. Backend (Spring Boot)
+
+REST API endpoint to receive Faro data
+
+Data validation and processing
+
+PostgreSQL storage
+
+3. Dashboard UI
+
+Query API for fetching RUM data
+
+Chart visualization (Chart.js/Recharts)
+
+Real-time monitoring
+
+Data Flow
+
+Browser App (Faro SDK) 
+  → POST /collect 
+    → Spring Boot Collector 
+      → Data Processing 
+        → PostgreSQL 
+          → Query API 
+            → Dashboard UI
+
+Part 1: Spring Boot Backend Implementation
+
+1.1 Project Setup
+
+Maven Dependencies (pom.xml)
+
+The provided pom.xml file[^156] includes all necessary dependencies:
+
+Spring Boot Web (REST API)
+
+Spring Boot Data JPA (Database access)
+
+PostgreSQL Driver
+
+Lombok (reduce boilerplate)
+
+Jackson (JSON processing)
+
+Validation
+
+1.2 Application Configuration
+
+Create application.yml:
+
+server:
+  port: 8080
+
+spring:
+  application:
+    name: rum-collector
+
+  datasource:
+    url: jdbc:postgresql://localhost:5432/rumdb
+    username: rumuser
+    password: rumpassword
+    driver-class-name: org.postgresql.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: true
+
+logging:
+  level:
+    com.yourcompany.rum: DEBUG
+    org.springframework.web: INFO
+
+  
+  
+1.3 Database Schema
+
+Create schema.sql:
+
+-- Logs table
+CREATE TABLE IF NOT EXISTS rum_logs (
+    id BIGSERIAL PRIMARY KEY,
+    app_name VARCHAR(255),
+    app_version VARCHAR(100),
+    session_id VARCHAR(255),
+    user_id VARCHAR(255),
+    page_url TEXT,
+    message TEXT,
+    level VARCHAR(50),
+    timestamp TIMESTAMP,
+    context JSONB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Metrics table (Web Vitals, Performance)
+CREATE TABLE IF NOT EXISTS rum_metrics (
+    id BIGSERIAL PRIMARY KEY,
+    app_name VARCHAR(255),
+    app_version VARCHAR(100),
+    session_id VARCHAR(255),
+    user_id VARCHAR(255),
+    page_url TEXT,
+    metric_type VARCHAR(100),
+    metric_values JSONB,
+    timestamp TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Events table (User Interactions)
+CREATE TABLE IF NOT EXISTS rum_events (
+    id BIGSERIAL PRIMARY KEY,
+    app_name VARCHAR(255),
+    session_id VARCHAR(255),
+    user_id VARCHAR(255),
+    event_name VARCHAR(255),
+    event_domain VARCHAR(255),
+    attributes JSONB,
+    timestamp TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Exceptions table
+CREATE TABLE IF NOT EXISTS rum_exceptions (
+    id BIGSERIAL PRIMARY KEY,
+    app_name VARCHAR(255),
+    session_id VARCHAR(255),
+    user_id VARCHAR(255),
+    page_url TEXT,
+    exception_type VARCHAR(255),
+    exception_value TEXT,
+    stacktrace TEXT,
+
+    timestamp TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Indexes for better query performance
+CREATE INDEX idx_logs_app_timestamp ON rum_logs(app_name, timestamp DESC);
+CREATE INDEX idx_logs_session ON rum_logs(session_id);
+CREATE INDEX idx_metrics_app_timestamp ON rum_metrics(app_name, timestamp DESC);
+CREATE INDEX idx_metrics_type ON rum_metrics(metric_type);
+CREATE INDEX idx_events_app_timestamp ON rum_events(app_name, timestamp DESC);
+CREATE INDEX idx_exceptions_app_timestamp ON rum_exceptions(app_name, timestamp DESC);
+
+1.4 Core Java Files
+
+Main Application Class
+
+See RumCollectorApp.java[^157] - This is your Spring Boot entry point with async processing
+enabled.
+
+Faro Payload Model
+
+See FaroPayload.java[^159] - Complete data model matching Faro's JSON structure with:
+
+Meta (app, page, session, browser, user)
+
+Logs
+
+Measurements (Web Vitals)
+
+Events
+
+Exceptions
+
+Traces
+
+Collector Controller
+
+See FaroController.java[^158] - REST endpoint at /collect that:
+
+Accepts POST requests with Faro payload
+
+Optional API key validation
+
+Asynchronous processing
+
+CORS configuration
+
+Data Processing Service
+
+See DataProcessingSvc.java[^160] - Processes incoming telemetry:
+
+Async processing with @Async
+
+Extracts logs, metrics, events, exceptions
+
+Calls storage service for persistence
+
+1.5 Storage Service Implementation
+
+package com.yourcompany.rum.service;
+
+import com.yourcompany.rum.entity.*;
+import com.yourcompany.rum.model.FaroPayload;
+import com.yourcompany.rum.repository.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+
+@Service
+@RequiredArgsConstructor
+public class StorageService {
+
+    private final LogRepository logRepository;
+    private final MetricRepository metricRepository;
+    private final EventRepository eventRepository;
+    private final ExceptionRepository exceptionRepository;
+
+    public void storeLog(FaroPayload.Meta meta, String message, 
+                        String level, String timestamp, String context) {
+        LogEntry log = new LogEntry();
+        log.setAppName(meta.getApp().getName());
+        log.setAppVersion(meta.getApp().getVersion());
+        log.setSessionId(meta.getSession().getId());
+        log.setUserId(meta.getUser() != null ? meta.getUser().getId() : null);
+        log.setPageUrl(meta.getPage().getUrl());
+        log.setMessage(message);
+        log.setLevel(level);
+        log.setTimestamp(parseTimestamp(timestamp));
+        log.setContext(context);
+        logRepository.save(log);
+    }
+
+    public void storeMetric(FaroPayload.Meta meta, String type, 
+                           String timestamp, String values) {
+        MetricEntry metric = new MetricEntry();
+        metric.setAppName(meta.getApp().getName());
+        metric.setAppVersion(meta.getApp().getVersion());
+        metric.setSessionId(meta.getSession().getId());
+        metric.setUserId(meta.getUser() != null ? meta.getUser().getId() : null);
+        metric.setPageUrl(meta.getPage().getUrl());
+        metric.setMetricType(type);
+        metric.setMetricValues(values);
+        metric.setTimestamp(parseTimestamp(timestamp));
+        metricRepository.save(metric);
+    }
+
+    public void storeEvent(FaroPayload.Meta meta, String name, String domain,
+                          String timestamp, String attributes) {
+        EventEntry event = new EventEntry();
+        event.setAppName(meta.getApp().getName());
+
+        event.setSessionId(meta.getSession().getId());
+        event.setUserId(meta.getUser() != null ? meta.getUser().getId() : null);
+        event.setEventName(name);
+        event.setEventDomain(domain);
+        event.setAttributes(attributes);
+        event.setTimestamp(parseTimestamp(timestamp));
+        eventRepository.save(event);
+    }
+
+    public void storeException(FaroPayload.Meta meta, String type, String value,
+                              String stacktrace, String timestamp) {
+        ExceptionEntry exception = new ExceptionEntry();
+        exception.setAppName(meta.getApp().getName());
+        exception.setSessionId(meta.getSession().getId());
+        exception.setUserId(meta.getUser() != null ? meta.getUser().getId() : null);
+        exception.setPageUrl(meta.getPage().getUrl());
+        exception.setExceptionType(type);
+        exception.setExceptionValue(value);
+        exception.setStacktrace(stacktrace);
+        exception.setTimestamp(parseTimestamp(timestamp));
+        exceptionRepository.save(exception);
+    }
+
+    public void storeTrace(FaroPayload.Meta meta, String traceId, String spanId) {
+        // Implement trace storage if needed
+    }
+
+    private LocalDateTime parseTimestamp(String timestamp) {
+        try {
+            return LocalDateTime.ofInstant(
+                Instant.parse(timestamp), 
+                ZoneId.systemDefault()
+            );
+        } catch (Exception e) {
+            return LocalDateTime.now();
+        }
+    }
+}
+
+1.6 Query API for Dashboard
+
+package com.yourcompany.rum.controller;
+
+import com.yourcompany.rum.service.QueryService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.web.bind.annotation.*;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/rum")
+@CrossOrigin(origins = "*")
+
+@RequiredArgsConstructor
+public class RumQueryController {
+
+    private final QueryService queryService;
+
+    @GetMapping("/metrics/web-vitals")
+    public List&lt;Map&lt;String, Object&gt;&gt; getWebVitals(
+            @RequestParam String appName,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime startTime,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime endTime) {
+        return queryService.getWebVitalsMetrics(appName, startTime, endTime);
+    }
+
+    @GetMapping("/errors")
+    public List&lt;Map&lt;String, Object&gt;&gt; getErrors(
+            @RequestParam String appName,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime startTime,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime endTime) {
+        return queryService.getExceptions(appName, startTime, endTime);
+    }
+
+    @GetMapping("/events")
+    public List&lt;Map&lt;String, Object&gt;&gt; getEvents(
+            @RequestParam String appName,
+            @RequestParam(required = false) String eventName,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime startTime,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime endTime) {
+        return queryService.getEvents(appName, eventName, startTime, endTime);
+    }
+
+    @GetMapping("/performance/summary")
+    public Map&lt;String, Object&gt; getPerformanceSummary(
+            @RequestParam String appName,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime startTime,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) 
+            LocalDateTime endTime) {
+        return queryService.getPerformanceSummary(appName, startTime, endTime);
+    }
+}
+
+Part 2: Custom Faro SDK Package
+
+2.1 Package Structure
+
+Create a new npm package @yourcompany/rum-sdk:
+
+rum-sdk/
+├── package.json
+├── tsconfig.json
+├── src/
+│   ├── index.ts
+│   ├── custom-faro-wrapper.ts
+│   ├── performance-collector.ts
+│   └── types.ts
+
+2.2 package.json
+
+{
+  "name": "@yourcompany/rum-sdk",
+  "version": "1.0.0",
+  "description": "Custom RUM SDK based on Grafana Faro",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@grafana/faro-core": "^1.7.0",
+    "@grafana/faro-web-sdk": "^1.7.0",
+    "web-vitals": "^3.5.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}
+
+2.3 Custom Wrapper Implementation
+
+// src/custom-faro-wrapper.ts
+import { initializeFaro, Faro } from '@grafana/faro-web-sdk';
+import { onCLS, onFID, onLCP, onINP, onTTFB } from 'web-vitals';
+
+export interface CustomRUMConfig {
+  collectorUrl: string;
+  appName: string;
+  appVersion: string;
+  environment?: string;
+  apiKey?: string;
+}
+
+export class CustomRUMSDK {
+  private faro: Faro;
+
+  constructor(config: CustomRUMConfig) {
+    // Initialize Faro with your Spring Boot collector endpoint
+    this.faro = initializeFaro({
+      url: config.collectorUrl, // e.g., 'http://localhost:8080/collect'
+      apiKey: config.apiKey,
+      app: {
+        name: config.appName,
+        version: config.appVersion,
+        environment: config.environment || 'production'
+      },
+      // Customize batching for offline environment
+      batching: {
+        enabled: true,
+        sendTimeout: 5000, // Send every 5 seconds
+        itemLimit: 50
+      }
+    });
+
+    // Automatically collect Web Vitals
+    this.initializeWebVitals();
+  }
+
+  private initializeWebVitals() {
+    // Largest Contentful Paint
+    onLCP((metric) =&gt; {
+      this.faro.api.pushMeasurement({
+        type: 'web_vitals_lcp',
+        values: {
+          value: metric.value,
+          rating: this.getRating(metric.rating)
+        }
+      });
+    });
+
+    // First Input Delay
+    onFID((metric) =&gt; {
+      this.faro.api.pushMeasurement({
+        type: 'web_vitals_fid',
+        values: {
+          value: metric.value,
+          rating: this.getRating(metric.rating)
+        }
+      });
+    });
+
+    // Cumulative Layout Shift
+    onCLS((metric) =&gt; {
+      this.faro.api.pushMeasurement({
+        type: 'web_vitals_cls',
+        values: {
+          value: metric.value,
+          rating: this.getRating(metric.rating)
+        }
+      });
+    });
+
+    // Interaction to Next Paint
+    onINP((metric) =&gt; {
+      this.faro.api.pushMeasurement({
+        type: 'web_vitals_inp',
+        values: {
+          value: metric.value,
+          rating: this.getRating(metric.rating)
+        }
+      });
+    });
+
+    // Time to First Byte
+    onTTFB((metric) =&gt; {
+      this.faro.api.pushMeasurement({
+        type: 'web_vitals_ttfb',
+        values: {
+          value: metric.value,
+          rating: this.getRating(metric.rating)
+        }
+      });
+    });
+  }
+
+  private getRating(rating: string): number {
+    const ratings = { 'good': 1, 'needs-improvement': 2, 'poor': 3 };
+    return ratings[rating] || 0;
+  }
+
+  // Custom event tracking
+  trackEvent(eventName: string, properties?: Record&lt;string, any&gt;) {
+    this.faro.api.pushEvent(eventName, properties);
+  }
+
+  // Custom log
+  log(message: string, level: 'info' | 'warn' | 'error' = 'info') {
+    this.faro.api.pushLog([message], { level });
+  }
+
+  // Track custom metric
+  trackMetric(metricName: string, value: number, context?: Record&lt;string, any&gt;) {
+    this.faro.api.pushMeasurement({
+      type: metricName,
+      values: { value },
+      context
+    });
+  }
+
+  // Set user context
+  setUser(userId: string, email?: string, username?: string) {
+    this.faro.api.setUser({
+      id: userId,
+      email,
+      username
+    });
+  }
+}
+
+// Export singleton
+let rumInstance: CustomRUMSDK | null = null;
+
+export function initRUM(config: CustomRUMConfig): CustomRUMSDK {
+  if (!rumInstance) {
+    rumInstance = new CustomRUMSDK(config);
+  }
+  return rumInstance;
+}
+
+export function getRUM(): CustomRUMSDK {
+  if (!rumInstance) {
+    throw new Error('RUM SDK not initialized. Call initRUM first.');
+  }
+  return rumInstance;
+}
+
+2.4 React Integration Example
+
+// src/index.ts (for React apps)
+export * from './custom-faro-wrapper';
+
+// React-specific hooks
+import { useEffect } from 'react';
+import { getRUM } from './custom-faro-wrapper';
+
+export function useRUMPageView(pageName: string) {
+  useEffect(() =&gt; {
+    getRUM().trackEvent('page_view', { page: pageName });
+  }, [pageName]);
+}
+
+export function useRUMError() {
+  useEffect(() =&gt; {
+    const handleError = (event: ErrorEvent) =&gt; {
+      getRUM().log(
+        `Error: ${event.message} at ${event.filename}:${event.lineno}`,
+        'error'
+      );
+    };
+
+    window.addEventListener('error', handleError);
+    return () =&gt; window.removeEventListener('error', handleError);
+  }, []);
+}
+
+2.5 Usage in Your Application
+
+// In your main.tsx or App.tsx (React)
+import { initRUM, useRUMPageView, useRUMError } from '@yourcompany/rum-sdk';
+
+// Initialize on app startup
+initRUM({
+  collectorUrl: 'http://your-internal-server:8080/collect',
+  appName: 'my-angular-app',
+  appVersion: '1.0.0',
+  environment: 'production',
+  apiKey: 'optional-key'
+});
+
+// In components
+function MyComponent() {
+  useRUMPageView('Home');
+  useRUMError();
+
+  const handleClick = () =&gt; {
+    getRUM().trackEvent('button_click', { button: 'submit' });
+  };
+
+  return &lt;button onClick={handleClick}&gt;Submit&lt;/button&gt;;
+}
+
+Part 3: Custom Dashboard UI
+
+3.1 Dashboard Service (API Client)
+
+// services/rum-api.service.ts
+import axios from 'axios';
+
+const API_BASE_URL = 'http://localhost:8080/api/rum';
+
+export interface WebVitalsData {
+  timestamp: string;
+  metric_type: string;
+  values: {
+    value: number;
+    rating: number;
+  };
+}
+
+export class RUMApiService {
+  async getWebVitals(
+    appName: string, 
+    startTime: Date, 
+    endTime: Date
+  ): Promise&lt;WebVitalsData[]&gt; {
+    const response = await axios.get(`${API_BASE_URL}/metrics/web-vitals`, {
+      params: {
+
+  
+        appName,
+        startTime: startTime.toISOString(),
+        endTime: endTime.toISOString()
+      }
+    });
+    return response.data;
+  }
+
+  async getErrors(appName: string, startTime: Date, endTime: Date) {
+    const response = await axios.get(`${API_BASE_URL}/errors`, {
+      params: { appName, startTime: startTime.toISOString(), 
+                endTime: endTime.toISOString() }
+    });
+    return response.data;
+  }
+
+  async getPerformanceSummary(appName: string, startTime: Date, endTime: Date) {
+    const response = await axios.get(`${API_BASE_URL}/performance/summary`, {
+      params: { appName, startTime: startTime.toISOString(), 
+                endTime: endTime.toISOString() }
+    });
+    return response.data;
+  }
+}
+
+export const rumApi = new RUMApiService();
+
+3.2 Performance Chart Component (React)
+
+// components/PerformanceChart.tsx
+import React, { useEffect, useState } from 'react';
+import { Line } from 'react-chartjs-2';
+import { rumApi } from '../services/rum-api.service';
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend
+} from 'chart.js';
+
+ChartJS.register(
+  CategoryScale, LinearScale, PointElement, 
+  LineElement, Title, Tooltip, Legend
+);
+
+export function PerformanceChart() {
+  const [chartData, setChartData] = useState&lt;any&gt;(null);
+
+  useEffect(() =&gt; {
+    loadData();
+  }, []);
+
+  const loadData = async () =&gt; {
+    const endTime = new Date();
+    const startTime = new Date(endTime.getTime() - 24 * 60 * 60 * 1000);
+
+    const data = await rumApi.getWebVitals('my-app', startTime, endTime);
+
+    // Group by metric type
+    const lcpData = data.filter(d =&gt; d.metric_type === 'web_vitals_lcp');
+    const fidData = data.filter(d =&gt; d.metric_type === 'web_vitals_fid');
+    const clsData = data.filter(d =&gt; d.metric_type === 'web_vitals_cls');
+
+    setChartData({
+      labels: lcpData.map(d =&gt; new Date(d.timestamp).toLocaleTimeString()),
+      datasets: [
+        {
+          label: 'LCP (ms)',
+          data: lcpData.map(d =&gt; d.values.value),
+          borderColor: 'rgb(75, 192, 192)',
+          tension: 0.1
+        },
+        {
+          label: 'FID (ms)',
+          data: fidData.map(d =&gt; d.values.value),
+          borderColor: 'rgb(255, 99, 132)',
+          tension: 0.1
+        },
+        {
+          label: 'CLS',
+          data: clsData.map(d =&gt; d.values.value),
+          borderColor: 'rgb(54, 162, 235)',
+          tension: 0.1
+        }
+      ]
+    });
+  };
+
+  if (!chartData) return <div>Loading...</div>;
+
+  return (
+    <div>
+      <h2>Web Vitals Performance</h2>
+      &lt;Line 
+        data={chartData} 
+        options={{
+          responsive: true,
+          plugins: {
+            legend: { position: 'top' },
+            title: { display: true, text: 'Real User Monitoring - Web Vitals' }
+          }
+        }}
+      /&gt;
+    </div>
+  );
+}
+
+    
+    
+    
+Part 4: Deployment & Testing
+
+4.1 Running the Spring Boot Backend
+
+# Build the project
+mvn clean install
+
+# Run the application
+mvn spring-boot:run
+
+# Or run the JAR
+java -jar target/rum-collector-1.0.0.jar
+
+4.2 Testing the Collector
+
+# Test with curl
+curl -X POST http://localhost:8080/collect \
+  -H "Content-Type: application/json" \
+  -d '{
+    "meta": {
+      "app": { "name": "test-app", "version": "1.0" },
+      "page": { "url": "http://localhost:3000" },
+      "session": { "id": "test-session" }
+    },
+    "measurements": [{
+      "type": "web_vitals_lcp",
+      "timestamp": "2025-10-30T00:00:00Z",
+      "values": { "value": 2400 }
+    }]
+  }'
+
+4.3 Network Configuration for Offline Use
+
+In your company network:
+
+1. Deploy Spring Boot app on an internal server (e.g., http://internal-rum-server:8080)
+
+2. Configure frontend apps to point to this URL
+
+3. No external network calls - everything stays within your network
+
+Summary
+
+You now have a complete, self-hosted RUM solution:
+
+1. ✅ Spring Boot backend receives and stores Faro data
+
+2. ✅ Custom Faro SDK package wraps Grafana Faro with your customizations
+
+3. ✅ Query API exposes data for dashboards
+
+4. ✅ Custom dashboard visualizes RUM data with charts
+
+5. ✅ Fully offline - works in restricted corporate networks
+
+All components work together seamlessly without requiring internet access or external services like
+Grafana Cloud.
+
+References
+
+90][
+
+[
+
+119][
+
+123][
+
+125][
+
+127][
+
+128][
+
+132][
+
+133][
+
+138][
+
+144][^150]
+
+[1] [2] [3] [4] [5] [6] [7] [8] [9] [10] [11] [12] [13] [14] [15] [16] [17] [18] [19] [20] [21] [22] [23] [24] [25] [26] [27] [28] [29] [30] [31] [32]
+
+[33] [34] [35] [36] [37] [38]
+
+⁂
+
+1. https://last9.io/blog/opentelemetry-for-spring/
+
+2. https://stackoverflow.com/questions/43541080/how-to-get-all-endpoints-list-after-startup-spring-boot
+
+3. https://grafana.com/docs/grafana-cloud/monitor-applications/frontend-observability/instrument/process-faro-tele
+
+metry/
+
+4. https://github.com/open-telemetry/opentelemetry-java-examples
+
+5. https://docs.spring.io/spring-boot/reference/actuator/endpoints.html
+
+6. https://grafana.com/blog/2022/04/26/set-up-and-observe-a-spring-boot-application-with-grafana-cloud-promethe
+
+us-and-opentelemetry/
+
+7. https://www.baeldung.com/java-opentelemetry-collector
+
+8. https://www.baeldung.com/spring-boot-opentelemetry-setup
+
+9. https://stackoverflow.com/questions/76292110/struggling-to-get-grafana-faro-shipping-web-metrics-to-promethe
+
+us
+
+10. https://last9.io/blog/distributed-tracing-with-spring-boot/
+
+11. https://grafana.com/blog/2023/10/30/how-to-integrate-a-spring-boot-app-with-grafana-using-opentelemetry-stan
+
+dards/
+
+12. https://grafana.com/docs/grafana-cloud/monitor-applications/frontend-observability/architecture/
+
+13. https://spring.io/blog/2024/10/28/lets-use-opentelemetry-with-spring
+
+14. https://stackoverflow.com/questions/19730520/what-can-be-a-sample-json-payload-for-my-object-structure
+
+15. https://grafana.com/docs/grafana-cloud/send-data/fleet-management/api-reference/collector-api/
+
+16. https://github.com/grafana/k8s-monitoring-helm/issues/1179
+
+17. https://stackoverflow.blog/2022/06/02/a-beginners-guide-to-json-the-data-format-for-the-internet/
+
+18. https://grafana.com/docs/alloy/latest/reference/components/faro/faro.receiver/
+
+19. https://pub.dev/packages/faro
+
+20. https://community.grafana.com/t/how-to-add-items-into-log-payload-in-alloy/143525
+
+21. https://knowledge.faro.com/Essentials/Software/Ports_and_Remote_URL_Access_Required_for_FARO_Softwa
+
+re
+
+22. https://grafana.com/docs/grafana/latest/dashboards/build-dashboards/view-dashboard-json-model/
+
+23. https://lumigo.io/opentelemetry/opentelemetry-for-java-applications-a-practical-guide/
+
+24. https://classic.yarnpkg.com/en/package/@grafana/faro-web-sdk
+
+25. https://github.com/grafana/alloy/issues/1973
+
+26. https://grafana.com/docs/agent/latest/flow/reference/components/faro.receiver/
+
+27. https://www.npmjs.com/package/@grafana/faro-transport-otlp-http
+
+28. https://jsonformatter.org/8290d8
+
+29. https://github.com/grafana/faro-web-sdk
+
+30. https://github.com/grafana/alloy/issues/1592
+
+31. https://grafana.com/docs/alloy/latest/reference/components/otelcol/otelcol.receiver.faro/
+
+32. https://knowledge.faro.com/Software/FARO_SCENE/SCENE/Export_Formats_Supported_by_SCENE
+
+33. https://signoz.io/blog/opentelemetry-spring-boot/
+
+34. https://grafana.com/docs/grafana-cloud/monitor-applications/frontend-observability/quickstart/javascript/
+
+35. https://www.dash0.com/guides/opentelemetry-collector
+
+36. https://www.geeksforgeeks.org/advance-java/how-to-get-all-endpoints-in-spring-boot/
+
+37. https://grafana.com/docs/grafana-cloud/monitor-infrastructure/integrations/integration-reference/integration-spri
+
+ng-boot/
+
+38. https://opentelemetry.io/docs/collector/
+
+
